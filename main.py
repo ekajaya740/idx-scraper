@@ -27,7 +27,7 @@ import time
 from urllib.parse import urljoin
 
 import pandas as pd
-import requests
+import cloudscraper
 from tqdm import tqdm
 
 # ---------------------------------------------------------------------------
@@ -136,23 +136,14 @@ def _refresh_cookie(session):
             timeout=15,
             stream=True,
         )
-    except requests.RequestException:
+    except Exception:
         pass
 
 
 def _get_session():
-    """Create a requests.Session with browser headers and WAF cookie."""
-    session = requests.Session()
+    """Create a cloudscraper session with browser headers."""
+    session = cloudscraper.create_scraper()
     session.headers.update(HEADERS)
-    adapter = requests.adapters.HTTPAdapter(
-        max_retries=requests.adapters.Retry(
-            total=3,
-            backoff_factor=1,
-            status_forcelist=[429, 500, 502, 503, 504],
-        )
-    )
-    session.mount("https://", adapter)
-    _refresh_cookie(session)
     return session
 
 
@@ -352,7 +343,7 @@ def main():
                         jitter(DELAY_ATTACHMENT)
                         download_file(session, code, year, pr, rtype, attachment["File_Path"])
                         ok = True
-                    except requests.RequestException as e:
+                    except Exception as e:
                         tqdm.write(f"  [{code}] Failed: {fname} — {e}")
 
             statuses.append(ok)
