@@ -43,7 +43,6 @@ Tagged releases (`v*`) are built by `.github/workflows/release.yml` and publishe
 |---|---|
 | `idx-scraper-<version>-linux-x64.tar.gz` | Linux x86-64 (glibc 2.27+) |
 | `idx-scraper-<version>-linux-arm64.tar.gz` | Linux arm64 |
-| `idx-scraper-<version>-macos-arm64.tar.gz` | macOS 15+ on Apple Silicon |
 
 Each archive contains the `idx-scraper` binary, `README.md` and `LICENSE`; `SHA256SUMS.txt` lists the archive checksums.
 
