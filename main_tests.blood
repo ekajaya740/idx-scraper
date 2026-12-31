@@ -1,0 +1,150 @@
+namespace idx_scraper_blood
+
+test "build_work expands all, quarterly and annual modes" {
+    let all_jobs: Vec<WorkItem> = build_work("all")
+    assert all_jobs.len() == 4u64
+    assert all_jobs[0].periode == "tw1" && all_jobs[0].report_type == "rdf"
+    assert all_jobs[1].periode == "tw2" && all_jobs[1].report_type == "rdf"
+    assert all_jobs[2].periode == "tw3" && all_jobs[2].report_type == "rdf"
+    assert all_jobs[3].periode == "" && all_jobs[3].report_type == "rda"
+
+    let q1: Vec<WorkItem> = build_work("tw1")
+    assert q1.len() == 2u64
+    assert q1[0].periode == "tw1" && q1[0].report_type == "rdf"
+    assert q1[1].periode == "tw1" && q1[1].report_type == "rda"
+
+    let annual: Vec<WorkItem> = build_work("tahunan")
+    assert annual.len() == 1u64
+    assert annual[0].periode == "" && annual[0].report_type == "rda"
+
+    let q3: Vec<WorkItem> = build_work("tw3")
+    assert q3.len() == 2u64
+    assert q3[0].report_type == "rdf" && q3[1].report_type == "rda"
+
+    assert work_desc(all_jobs.view_of()) == "tw1/rdf, tw2/rdf, tw3/rdf, rda/rda"
+    assert work_desc(q1.view_of()) == "tw1/rdf, tw1/rda"
+    assert work_label("", "rda") == "rda"
+    assert work_label("tw1", "rdf") == "tw1/rdf"
+}
+
+test "is_report_file matches the Python filter" {
+    assert is_report_file("anything.pdf", "rda")
+    assert is_report_file("instance.zip", "rdf")
+    assert is_report_file("FinancialStatement-2026-I-AADI.xlsx", "rdf")
+    assert is_report_file("old-report.xls", "rdf")
+    assert is_report_file("Laporan Keuangan - 31 Maret 2026.pdf", "rdf")
+    assert is_report_file("LK AADI.pdf", "rdf")
+    assert is_report_file("laporan_keuangan_q1.pdf", "rdf")
+    assert !is_report_file("FinancialStatement-2026-I-AADI.pdf", "rdf")
+    assert !is_report_file("company-profile.pdf", "rdf")
+    assert !is_report_file("presentation.pdf", "rdf")
+}
+
+test "API and download URLs encode their parts" {
+    let expected_rdf = "https://www.idx.co.id/primary/ListedCompany/GetFinancialReport?indexFrom=1&pageSize=100&year=2026&reportType=rdf&EmitenType=s&periode=tw1&kodeEmiten=&SortColumn=KodeEmiten&SortOrder=asc"
+    assert build_api_url("2026", "tw1", "s", 1u64, "rdf", 100u64) == expected_rdf
+    assert build_api_url("2026", "tw1", "s", 1u64, "rdf", 100u64).len() == expected_rdf.len()
+
+    let expected_rda = "https://www.idx.co.id/primary/ListedCompany/GetFinancialReport?indexFrom=2&pageSize=50&year=2026&reportType=rda&EmitenType=o&periode=&kodeEmiten=&SortColumn=KodeEmiten&SortOrder=asc"
+    assert build_api_url("2026", "tw1", "o", 2u64, "rda", 50u64) == expected_rda
+
+    assert encode_path_segments("/Portals/0/My File (1).pdf") == "/Portals/0/My%20File%20%281%29.pdf"
+    assert encode_path_segments("/a//b") == "/a//b"
+    assert encode_path_segments("/caf\u{e9}.pdf") == "/caf%C3%A9.pdf"
+
+    assert file_url("/Portals/0/a b.zip") == "https://www.idx.co.id/Portals/0/a%20b.zip"
+    assert file_url("Portals/0/a.pdf") == "https://www.idx.co.id/Portals/0/a.pdf"
+
+    assert file_basename("/Portals/0/My File.pdf") == "My File.pdf"
+    assert file_basename("plain.pdf") == "plain.pdf"
+    assert download_dir_for("download", "AADI", "2026", "tw1", "rdf") == "download/AADI/2026/tw1/rdf"
+    assert download_dir_for("download", "AADI", "2026", "", "rda") == "download/AADI/2026/rda"
+}
+
+test "report page JSON decodes the IDX response shape" {
+    let text = r#"{"Search":{"ReportType":"rdf","indexfrom":1},"ResultCount":2,"Results":[{"KodeEmiten":"AADI","File_Modified":"2026-04-30T16:51:25.623","Report_Period":"TW1","Report_Year":"2026","NamaEmiten":"PT Adaro Andalan Indonesia Tbk","Attachments":[{"Emiten_Code":"AADI","File_ID":"x","File_Name":"instance.zip","File_Path":"/Portals/0/a b.zip","File_Size":141603,"File_Type":".zip"}]},{"KodeEmiten":"BBCA","NamaEmiten":null,"Attachments":null}]}"#
+    let page: ReportPage = std.json.decode<ReportPage>(text)?
+    assert page.result_count == 2u64
+    assert page.results.len() == 2u64
+    assert page.results[0].code == .Some("AADI")
+    assert page.results[0].company == .Some("PT Adaro Andalan Indonesia Tbk")
+    if page.results[0].attachments is .Some(list) {
+        assert list.len() == 1u64
+        assert list[0].file_name == .Some("instance.zip")
+        assert list[0].file_path == .Some("/Portals/0/a b.zip")
+    } else {
+        assert false
+    }
+    assert page.results[1].code == .Some("BBCA")
+    assert page.results[1].company is .None
+    assert page.results[1].attachments is .None
+}
+
+test "resume CSV round-trips quoted company names and excludes failed rows" {
+    provide { std.sys.MemFs } {
+        let rows: Vec<StatusRow> = [
+            StatusRow { code: "AADI", company: "PT Adaro, \"Andalan\" Tbk", report_type: "rdf", periode: "tw1", year: "2026", status: true },
+            StatusRow { code: "BBCA", company: "PT Bank Central Asia Tbk", report_type: "rda", periode: "", year: "2025", status: false },
+        ]
+        save_status("idx_companies.csv", rows.view_of())?
+        let text: str = std.sys.Fs.read_text("idx_companies.csv")?
+        assert text.starts_with("code,company,report_type,periode,year,status\n")
+        assert text.contains("PT Adaro, \"\"Andalan\"\" Tbk")
+        assert text.contains(",True\n")
+        assert text.contains(",False\n")
+
+        let done: Vec<ResumeKey> = load_done("idx_companies.csv")?
+        assert done.len() == 1u64
+        assert done[0].code == "AADI"
+        assert done[0].report_type == "rdf"
+        assert done[0].periode == "tw1"
+        assert done[0].year == "2026"
+    }
+}
+
+test "load_done tolerates legacy CSVs without periode and year columns" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("old.csv", "company,report_type,status\nAADI,rdf,True\nBBCA,rda,False\n")?
+        let done: Vec<ResumeKey> = load_done("old.csv")?
+        assert done.len() == 1u64
+        assert done[0].code == "AADI"
+        assert done[0].report_type == "rdf"
+        assert done[0].periode == ""
+        assert done[0].year == ""
+
+        let missing: Vec<ResumeKey> = load_done("missing.csv")?
+        assert missing.len() == 0u64
+    }
+}
+
+test "load_config applies .env overrides and keeps defaults for unset keys" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text(".env", "# comment\n\nPAGE_SIZE=25\nDOWNLOAD_TIMEOUT=7\nDOWNLOAD_DIR=out\nDELAY_PAGE_MIN=0.1\nDELAY_PAGE_MAX=0.2\nDELAY_COMPANY_MIN=0\nDELAY_COMPANY_MAX=0.5\n")?
+        let cfg: Config = load_config(".env")?
+        assert cfg.page_size == 25u64
+        assert cfg.download_timeout_s == 7u64
+        assert cfg.download_dir == "out"
+        assert cfg.delay_page_min == 0.1
+        assert cfg.delay_page_max == 0.2
+        assert cfg.delay_company_min == 0.0
+        assert cfg.delay_company_max == 0.5
+        assert cfg.delay_attachment_min == 0.2
+        assert cfg.delay_attachment_max == 0.8
+
+        let defaults: Config = load_config("missing.env")?
+        assert defaults.page_size == 100u64
+        assert defaults.download_timeout_s == 120u64
+        assert defaults.download_dir == "download"
+    }
+}
+
+test "download_file streams a stub response into the output path" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/Portals/0/My%20File.pdf", 200u16, "hello world")
+        let cfg: Config = Config.default()
+        cfg.download_dir = "download"
+        download_file("AADI", "2026", "tw1", "rdf", "/Portals/0/My File.pdf", cfg)?
+        let bytes: Vec<u8> = std.sys.Fs.read("download/AADI/2026/tw1/rdf/My File.pdf")?
+        assert std.bytes.to_str(bytes.view_of())? == "hello world"
+    }
+}

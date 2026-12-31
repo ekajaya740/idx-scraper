@@ -1,0 +1,743 @@
+/// IDX Financial Report Scraper — Blood rewrite of the Python `main.py` tool.
+///
+/// Fetches quarterly financial reports (`rdf`) and annual reports (`rda`) from the
+/// Indonesia Stock Exchange API and downloads PDF, XLSX and ZIP (XBRL) attachments.
+///
+/// Usage: `idx-scraper <year> <periode> [emiten_type]` (built with `blood build`), or
+/// `blood run -- <year> <periode> [emiten_type]`.
+namespace idx_scraper_blood
+
+// ---------------------------------------------------------------------------
+// Constants (defaults; override via .env)
+// ---------------------------------------------------------------------------
+
+pub const IDX_BASE_URL: str = "https://www.idx.co.id"
+pub const IDX_API_URL: str = "https://www.idx.co.id/primary/ListedCompany/GetFinancialReport"
+pub const REFERER_URL: str = "https://www.idx.co.id/id/perusahaan-tercatat/laporan-keuangan-dan-tahunan"
+pub const ORIGIN_URL: str = "https://www.idx.co.id"
+pub const USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+pub const ACCEPT_HEADER: str = "application/json, text/plain, */*"
+pub const ACCEPT_LANGUAGE: str = "en-US,en;q=0.9,id;q=0.8"
+
+pub const API_TIMEOUT_MS: u64 = 30_000
+pub const COOKIE_TIMEOUT_MS: u64 = 15_000
+pub const DOWNLOAD_CHUNK_BYTES: u64 = 65_536
+
+pub const DEFAULT_PAGE_SIZE: u64 = 100
+pub const DEFAULT_DOWNLOAD_TIMEOUT_S: u64 = 120
+pub const DEFAULT_DOWNLOAD_DIR: str = "download"
+pub const STATUS_CSV_DEFAULT: str = "idx_companies.csv"
+
+pub const LK_KEYWORDS: [str; 23] = [
+    "lk ", " lk ", "_lk", "lk_", "_lk_",
+    "laporan keuangan", "laporan_keuangan", "lap keu",
+    "lk-", "-lk", "lap_keu",
+    "3103", "31 maret", "31maret",
+    "3006", "30 juni", "30juni",
+    "3009", "30 september", "30september",
+    "audit", "pt", "tbk",
+]
+
+// ---------------------------------------------------------------------------
+// Errors and configuration
+// ---------------------------------------------------------------------------
+
+/// One failure message, used across the CLI boundary.
+pub struct AppError {
+    pub message: str,
+}
+
+/// Runtime configuration (defaults overridden by `.env` in the working directory).
+pub struct Config {
+    pub page_size: u64,
+    pub download_timeout_s: u64,
+    pub download_dir: str,
+    pub status_csv: str,
+    pub delay_page_min: f64,
+    pub delay_page_max: f64,
+    pub delay_company_min: f64,
+    pub delay_company_max: f64,
+    pub delay_attachment_min: f64,
+    pub delay_attachment_max: f64,
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        page_size: DEFAULT_PAGE_SIZE,
+        download_timeout_s: DEFAULT_DOWNLOAD_TIMEOUT_S,
+        download_dir: DEFAULT_DOWNLOAD_DIR,
+        status_csv: STATUS_CSV_DEFAULT,
+        delay_page_min: 1.0,
+        delay_page_max: 3.0,
+        delay_company_min: 0.5,
+        delay_company_max: 2.0,
+        delay_attachment_min: 0.2,
+        delay_attachment_max: 0.8,
+    }
+}
+
+priv fn config_u64(snap: config.Snapshot, key: str, fallback: u64) -> u64 fails { AppError } {
+    let .Some(raw) = snap.get_str(key) else { return fallback }
+    let trimmed = raw.trim()
+    let value: u64 = std.num.parse_u64(trimmed) catch {
+        _ => fail AppError { message: "$key must be an unsigned integer, got \"$trimmed\"" },
+    }
+    value
+}
+
+priv fn config_f64(snap: config.Snapshot, key: str, fallback: f64) -> f64 fails { AppError } {
+    let .Some(raw) = snap.get_str(key) else { return fallback }
+    let trimmed = raw.trim()
+    let value: f64 = std.num.parse_f64(trimmed) catch {
+        _ => fail AppError { message: "$key must be a number, got \"$trimmed\"" },
+    }
+    value
+}
+
+priv fn config_delay(
+    snap: config.Snapshot,
+    prefix: str,
+    fallback_min: f64,
+    fallback_max: f64,
+) -> (f64, f64) fails { AppError } {
+    let min_key = "${prefix}_MIN"
+    let max_key = "${prefix}_MAX"
+    let lo: f64 = config_f64(snap, min_key, fallback_min)?
+    let hi: f64 = config_f64(snap, max_key, fallback_max)?
+    (lo, hi)
+}
+
+/// Loads overrides from a `.env` file (missing file is fine; defaults stay).
+pub fn load_config(env_path: str) -> Config needs { std.sys.Fs } fails { AppError } {
+    let cfg: Config = Config.default()
+    let snap: config.Snapshot = config.load_dotenv_file(env_path, true) catch {
+        e => fail AppError { message: "reading $env_path: ${e}" },
+    }
+    cfg.page_size = config_u64(snap, "PAGE_SIZE", cfg.page_size)?
+    cfg.download_timeout_s = config_u64(snap, "DOWNLOAD_TIMEOUT", cfg.download_timeout_s)?
+    if snap.get_str("DOWNLOAD_DIR") is .Some(v) {
+        cfg.download_dir = v.to_owned()
+    }
+    let (page_min, page_max) = config_delay(snap, "DELAY_PAGE", cfg.delay_page_min, cfg.delay_page_max)?
+    cfg.delay_page_min = page_min
+    cfg.delay_page_max = page_max
+    let (company_min, company_max) = config_delay(snap, "DELAY_COMPANY", cfg.delay_company_min, cfg.delay_company_max)?
+    cfg.delay_company_min = company_min
+    cfg.delay_company_max = company_max
+    let (attachment_min, attachment_max) = config_delay(snap, "DELAY_ATTACHMENT", cfg.delay_attachment_min, cfg.delay_attachment_max)?
+    cfg.delay_attachment_min = attachment_min
+    cfg.delay_attachment_max = attachment_max
+    cfg
+}
+
+// ---------------------------------------------------------------------------
+// API response types
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct Attachment {
+    @std.Json(rename: "File_Name")
+    pub file_name: Option<str>,
+    @std.Json(rename: "File_Path")
+    pub file_path: Option<str>,
+}
+
+@derive(std.Json)
+pub struct CompanyEntry {
+    @std.Json(rename: "KodeEmiten")
+    pub code: Option<str>,
+    @std.Json(rename: "NamaEmiten")
+    pub company: Option<str>,
+    @std.Json(rename: "Attachments")
+    pub attachments: Option<Vec<Attachment>>,
+}
+
+@derive(std.Json)
+pub struct ReportPage {
+    @std.Json(rename: "ResultCount")
+    pub result_count: u64 = 0,
+    @std.Json(rename: "Results")
+    pub results: Vec<CompanyEntry> = [],
+}
+
+// ---------------------------------------------------------------------------
+// Work planning and filtering
+// ---------------------------------------------------------------------------
+
+pub struct WorkItem {
+    pub periode: str,
+    pub report_type: str,
+}
+
+/// Expands the CLI `periode` into the `(periode, report_type)` jobs to fetch.
+pub fn build_work(periode: str) -> Vec<WorkItem> {
+    let work: Vec<WorkItem> = []
+    if periode == "all" {
+        work.push(WorkItem { periode: "tw1", report_type: "rdf" })
+        work.push(WorkItem { periode: "tw2", report_type: "rdf" })
+        work.push(WorkItem { periode: "tw3", report_type: "rdf" })
+        work.push(WorkItem { periode: "", report_type: "rda" })
+        return work
+    }
+    if periode == "tw1" || periode == "tw2" || periode == "tw3" {
+        work.push(WorkItem { periode: periode.clone(), report_type: "rdf" })
+    }
+    let rda_periode = if periode == "tahunan" { "" } else { periode }
+    work.push(WorkItem { periode: rda_periode.clone(), report_type: "rda" })
+    work
+}
+
+/// Label used in progress output: `tw1/rdf` or `rda`.
+pub fn work_label(periode: str, report_type: str) -> str {
+    if periode.is_empty() {
+        report_type.clone()
+    } else {
+        "${periode}/${report_type}"
+    }
+}
+
+/// Job description for the startup line (empty periode is shown as `rda`).
+pub fn work_desc(work: [WorkItem]) -> str {
+    let out = ""
+    for i in 0..work.len() {
+        if i > 0u64 { out.push(", ") }
+        let p: str = work[i].periode.clone()
+        if p.is_empty() { out.push("rda") } else { out.push(p) }
+        out.push("/")
+        out.push(work[i].report_type)
+    }
+    out
+}
+
+/// Decides whether an attachment should be downloaded.
+///
+/// `rda` (annual report) takes everything. `rdf` (quarterly financial) takes files whose
+/// lowercase name matches [[LK_KEYWORDS]], plus every `.zip` (XBRL), `.xls` and `.xlsx`.
+pub fn is_report_file(filename: str, report_type: str) -> bool {
+    if report_type == "rda" { return true }
+    let lower: str = std.text.ascii_lower_str(filename)
+    if lower.ends_with(".zip") || lower.ends_with(".xls") || lower.ends_with(".xlsx") {
+        return true
+    }
+    for i in 0..LK_KEYWORDS.len() {
+        if lower.contains(LK_KEYWORDS[i]) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// URLs
+// ---------------------------------------------------------------------------
+
+priv fn encode_query_value(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+/// Percent-encodes every segment of a raw URL path, keeping the `/` separators.
+pub fn encode_path_segments(path: str) -> str {
+    let out = ""
+    let first = true
+    for part in path.split("/") {
+        if !first { out.push("/") }
+        first = false
+        std.url.encode_component(mut out, part)
+    }
+    out
+}
+
+/// Full download URL for an attachment's `File_Path` from the API.
+pub fn file_url(file_path: str) -> str {
+    let raw = if file_path.starts_with("/") {
+        file_path.clone()
+    } else {
+        "/${file_path}"
+    }
+    "${IDX_BASE_URL}${encode_path_segments(raw)}"
+}
+
+/// Builds the GetFinancialReport URL. `indexFrom` is a 1-based page number, not an offset.
+pub fn build_api_url(
+    year: str,
+    periode: str,
+    emiten_type: str,
+    page: u64,
+    report_type: str,
+    page_size: u64,
+) -> str {
+    let effective_periode = if report_type == "rdf" { periode } else { "" }
+    let qp_year = encode_query_value(year)
+    let qp_periode = encode_query_value(effective_periode)
+    let qp_emiten = encode_query_value(emiten_type)
+    "${IDX_API_URL}?indexFrom=${page}&pageSize=${page_size}&year=${qp_year}&reportType=${report_type}&EmitenType=${qp_emiten}&periode=${qp_periode}&kodeEmiten=&SortColumn=KodeEmiten&SortOrder=asc"
+}
+
+/// Output directory for one job: `{download_dir}/{code}/{year}/{periode}/{report_type}`
+/// (the empty periode segment is omitted).
+pub fn download_dir_for(
+    download_dir: str,
+    code: str,
+    year: str,
+    periode: str,
+    report_type: str,
+) -> str {
+    if periode.is_empty() {
+        "${download_dir}/${code}/${year}/${report_type}"
+    } else {
+        "${download_dir}/${code}/${year}/${periode}/${report_type}"
+    }
+}
+
+/// The last `/`-separated component of an attachment path.
+pub fn file_basename(file_path: str) -> str {
+    match try std.text.rfind(file_path, "/") {
+        .Ok(at) => file_path[at + 1u64..file_path.len()].clone(),
+        .Err(_) => file_path.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resume CSV
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Hash)
+pub struct ResumeKey {
+    pub code: str,
+    pub report_type: str,
+    pub periode: str,
+    pub year: str,
+}
+
+pub struct StatusRow {
+    pub code: str,
+    pub company: str,
+    pub report_type: str,
+    pub periode: str,
+    pub year: str,
+    pub status: bool,
+}
+
+priv fn bytes_to_text(bytes: [u8]) -> str {
+    std.bytes.to_str(bytes) catch { _ => "" }
+}
+
+priv fn status_is_true(text: str) -> bool {
+    let t = text.trim()
+    std.text.eq_ignore_ascii_case(t, "true") || t == "1"
+}
+
+/// Writes every row to `path` as RFC 4180 CSV with header
+/// `code,company,report_type,periode,year,status`.
+pub fn save_status(path: str, rows: [StatusRow]) needs { std.sys.Fs } fails { AppError } {
+    let opts: csv.Options = csv.Options.rfc4180()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("code,company,report_type,periode,year,status\n")
+    for i in 0..rows.len() {
+        let r: view StatusRow = rows[i]
+        csv.write_field(mut out, r.code, opts)
+        out.push_byte(',')
+        csv.write_field(mut out, r.company, opts)
+        out.push_byte(',')
+        csv.write_field(mut out, r.report_type, opts)
+        out.push_byte(',')
+        csv.write_field(mut out, r.periode, opts)
+        out.push_byte(',')
+        csv.write_field(mut out, r.year, opts)
+        out.push_byte(',')
+        if r.status {
+            out.push_str("True")
+        } else {
+            out.push_str("False")
+        }
+        out.push_byte('\n')
+    }
+    let text: str = out.to_str() catch { _ => fail AppError { message: "cannot encode $path" } }
+    std.sys.write_text(path, text) catch { e => fail AppError { message: "writing $path: $e" } }
+}
+
+priv fn header_col(rec: csv.OwnedRecord, name: str) -> Option<u64> {
+    for i in 0..rec.len() {
+        let text: str = bytes_to_text(rec.field(i))
+        if text == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn record_field(rec: csv.OwnedRecord, index: u64, fallback: str) -> str {
+    if index >= rec.len() { return fallback.clone() }
+    bytes_to_text(rec.field(index))
+}
+
+fn optional_col(rec: csv.OwnedRecord, name: str) -> Option<u64> {
+    header_col(rec, name)
+}
+
+/// Reads `path` and returns the set of `(code, report_type, periode, year)` keys whose
+/// `status` is true. Tolerates CSVs missing `periode`/`year` columns and the old
+/// `company`-as-code header.
+pub fn load_done(path: str) -> Vec<ResumeKey> needs { std.sys.Fs } fails { AppError } {
+    let done: Vec<ResumeKey> = Vec.new<ResumeKey>()
+    let exists: bool = std.sys.Fs.exists(path) catch { e => fail AppError { message: "checking $path: $e" } }
+    if !exists {
+        return done
+    }
+    let bytes_vec: Vec<u8> = std.sys.Fs.read(path) catch { e => fail AppError { message: "reading $path: $e" } }
+    let data: [u8] = bytes_vec.view_of()
+    let opts: csv.Options = csv.Options.rfc4180()
+    let cur: csv.Cursor = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec: csv.OwnedRecord = csv.OwnedRecord.new()
+    let header: Option<csv.Row> = cur.next_record(data, opts, mut rec) catch {
+        e => fail AppError { message: "parsing $path: $e" },
+    }
+    if header is .None { return done }
+    let code_col: Option<u64> = match header_col(rec, "code") {
+        .Some(v) => .Some(v),
+        .None => header_col(rec, "company"),
+    }
+    let code_idx: u64 = match code_col {
+        .Some(v) => v,
+        .None => fail AppError { message: "$path has neither a code nor a company column" },
+    }
+    let type_idx: u64 = match header_col(rec, "report_type") {
+        .Some(v) => v,
+        .None => fail AppError { message: "$path has no report_type column" },
+    }
+    let status_idx: u64 = match header_col(rec, "status") {
+        .Some(v) => v,
+        .None => fail AppError { message: "$path has no status column" },
+    }
+    let per_idx: Option<u64> = optional_col(rec, "periode")
+    let year_idx: Option<u64> = optional_col(rec, "year")
+    loop {
+        let next: Option<csv.Row> = cur.next_record(data, opts, mut rec) catch {
+            e => fail AppError { message: "parsing $path: $e" },
+        }
+        if next is .None { break }
+        let code: str = record_field(rec, code_idx, "")
+        if code.is_empty() { continue }
+        let status_text: str = record_field(rec, status_idx, "")
+        if !status_is_true(status_text) { continue }
+        let report_type: str = record_field(rec, type_idx, "")
+        let periode: str = match per_idx {
+            .Some(i) => record_field(rec, i, ""),
+            .None => "",
+        }
+        let year: str = match year_idx {
+            .Some(i) => record_field(rec, i, ""),
+            .None => "",
+        }
+        done.push(ResumeKey { code, report_type, periode, year })
+    }
+    done
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
+priv fn browser_get(url: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    http.ClientRequest.get(url)
+        .with_header("User-Agent", USER_AGENT)?
+        .with_header("Accept", ACCEPT_HEADER)?
+        .with_header("Accept-Language", ACCEPT_LANGUAGE)?
+        .with_header("Referer", REFERER_URL)?
+        .with_header("Origin", ORIGIN_URL)?
+}
+
+priv fn client_timeout_ms(ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 10_000u64,
+        headers_ms: ms,
+        total_ms: ms,
+        idle_ms: ms,
+    }
+}
+
+/// Re-visits the referer page to obtain a fresh WAF cookie. Errors are swallowed.
+pub fn refresh_cookie() needs { http.Client } {
+    let req: http.ClientRequest = browser_get(REFERER_URL) catch { _ => return }
+    let req = req.with_timeout(client_timeout_ms(COOKIE_TIMEOUT_MS))
+    let _ = http.Client.execute(req) catch { _ => return }
+}
+
+priv fn api_get(url: str) -> http.ClientResponse needs { http.Client } fails { AppError } {
+    let req: http.ClientRequest = browser_get(url) catch {
+        e => fail AppError { message: "building request for $url: $e" },
+    }
+    let req = req.with_timeout(client_timeout_ms(API_TIMEOUT_MS))
+    http.Client.execute(req) catch {
+        e => fail AppError { message: "GET $url: ${e.describe()}" },
+    }
+}
+
+priv fn page_from_response(resp: http.ClientResponse) -> ReportPage fails { AppError } {
+    if !resp.is_ok() {
+        fail AppError { message: "API request failed with HTTP ${resp.status}" }
+    }
+    resp.json<ReportPage>() catch {
+        e => fail AppError { message: "invalid API response: ${e.describe()}" },
+    }
+}
+
+/// Fetches one API page, retrying once after a fresh WAF cookie when the server answers 403.
+pub fn fetch_page(
+    year: str,
+    periode: str,
+    emiten_type: str,
+    page: u64,
+    report_type: str,
+    cfg: Config,
+) -> ReportPage needs { http.Client } fails { AppError } {
+    let url: str = build_api_url(year, periode, emiten_type, page, report_type, cfg.page_size)
+    let resp: http.ClientResponse = api_get(url)?
+    if resp.status == 403u16 {
+        refresh_cookie()
+        let retry: http.ClientResponse = api_get(url)?
+        return page_from_response(retry)?
+    }
+    page_from_response(resp)?
+}
+
+/// Paginates through every API page for one `(periode, report_type)` job.
+pub fn fetch_all_results(
+    year: str,
+    periode: str,
+    emiten_type: str,
+    report_type: str,
+    cfg: Config,
+    mut rng: std.rand.Rng,
+) -> Vec<CompanyEntry> needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { AppError } {
+    let first: ReportPage = fetch_page(year, periode, emiten_type, 1u64, report_type, cfg)?
+    let total: u64 = first.result_count
+    if total == 0u64 { return Vec.new<CompanyEntry>() }
+    let all_results: Vec<CompanyEntry> = move first.results
+    let total_pages: u64 = (total + cfg.page_size - 1u64) / cfg.page_size
+    for page in 2..=total_pages {
+        jitter(cfg.delay_page_min, cfg.delay_page_max, mut rng)
+        let data: ReportPage = fetch_page(year, periode, emiten_type, page, report_type, cfg)?
+        all_results.append_move(move data.results)
+        std.sys.Stdio.eprintln("  Pages $report_type: $page/$total_pages (${all_results.len()}/$total)")
+        if page % 10u64 == 0u64 { refresh_cookie() }
+    }
+    all_results
+}
+
+// ---------------------------------------------------------------------------
+// Download
+// ---------------------------------------------------------------------------
+
+priv fn jitter(lo: f64, hi: f64, mut rng: std.rand.Rng) needs { std.sys.Clock } {
+    let secs: f64 = rng.range_f64(lo, hi)
+    if secs <= 0.0 { return }
+    let ns: u64 = (secs * 1_000_000_000.0).to_u64()
+    if ns > 0u64 { std.time.sleep(std.time.nanos(ns)) }
+}
+
+/// Downloads one attachment into
+/// `{download_dir}/{code}/{year}/{periode}/{report_type}/{filename}`.
+pub fn download_file(
+    code: str,
+    year: str,
+    periode: str,
+    report_type: str,
+    file_path: str,
+    cfg: Config,
+) needs { http.Client, std.sys.Fs } fails { AppError } {
+    let filename: str = file_basename(file_path)
+    let dir: str = download_dir_for(cfg.download_dir, code, year, periode, report_type)
+    std.sys.Fs.make_dir_all(dir) catch {
+        e => fail AppError { message: "creating $dir: $e" },
+    }
+    let local_path = "${dir}/${filename}"
+    let url: str = file_url(file_path)
+    let req: http.ClientRequest = browser_get(url) catch {
+        e => fail AppError { message: "building request for $url: $e" },
+    }
+    let timeout_ms: u64 = cfg.download_timeout_s * 1_000u64
+    let req = req.with_timeout(client_timeout_ms(timeout_ms))
+    let opened: http.OpenedResponse = http.Client.open(req) catch {
+        e => fail AppError { message: "GET $url: ${e.describe()}" },
+    }
+    let (status, _headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if status < 200u16 || status >= 300u16 {
+        fail AppError { message: "GET $url: HTTP $status" }
+    }
+    let fd: std.os.Fd = std.sys.Fs.open(local_path, std.sys.OpenHow.Truncate) catch {
+        e => fail AppError { message: "creating $local_path: $e" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    loop {
+        let chunk: http.ClientBodyChunk = http.Client.read_body(mut body, DOWNLOAD_CHUNK_BYTES) catch {
+            e => fail AppError { message: "reading $url: ${e.describe()}" },
+        }
+        std.sys.Fs.write_all(fd, chunk.data.view_of()) catch {
+            e => fail AppError { message: "writing $local_path: $e" },
+        }
+        if chunk.done { break }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+pub fn usage_text() -> str {
+    "Usage: idx-scraper <year> <periode> [emiten_type]\n  periode    : tw1 | tw2 | tw3 | tahunan | all\n  emiten_type: s (default) | o\n"
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } fails { AppError } {
+    std.sys.Stdio.write_out("${text}\n") catch {
+        e => fail AppError { message: "stdout: $e" },
+    }
+}
+
+/// Runs the scrape for already-parsed CLI arguments (`year`, `periode`, optional `emiten_type`).
+pub fn run_cli(args: [str], cfg: Config) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { AppError } {
+    let year: str = args[0].clone()
+    let periode: str = args[1].clone()
+    let emiten_type: str = if args.len() >= 3u64 { args[2].clone() } else { "s" }
+    let work: Vec<WorkItem> = build_work(periode)
+    write_line("Year: $year  emiten_type: $emiten_type")?
+    write_line("Jobs: ${work.len()} (${work_desc(work.view_of())})")?
+    let done: Vec<ResumeKey> = load_done(cfg.status_csv)?
+    let done_set: std.Set<str> = std.Set.new<str>()
+    for i in 0..done.len() {
+        let key: ResumeKey = done[i].clone()
+        let _ = done_set.insert(resume_key_string(key))
+    }
+    let rows: Vec<StatusRow> = []
+    for i in 0..done.len() {
+        let key: ResumeKey = done[i].clone()
+        rows.push(StatusRow {
+            code: key.code,
+            company: "",
+            report_type: key.report_type,
+            periode: key.periode,
+            year: key.year,
+            status: true,
+        })
+    }
+    let seed: u64 = std.time.wall_ns().to_u64()
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    for j in 0..work.len() {
+        let job_periode: str = work[j].periode.clone()
+        let rt: str = work[j].report_type.clone()
+        let label: str = work_label(job_periode, rt)
+        let results: Vec<CompanyEntry> = fetch_all_results(year, job_periode, emiten_type, rt, cfg, mut rng)?
+        let total_companies: u64 = results.len()
+        write_line("")?
+        write_line("[$label] Total companies: $total_companies")?
+        let pending: Vec<CompanyEntry> = []
+        for entry in move results {
+            let key_text: str = entry_key_text(entry, rt, job_periode, year)
+            if !done_set.contains_str(key_text) {
+                pending.push(move entry)
+            }
+        }
+        let pending_count: u64 = pending.len()
+        let already: u64 = total_companies - pending_count
+        write_line("[$label] Already done: $already, remaining: $pending_count")?
+        let idx: u64 = 0u64
+        for entry in move pending {
+            idx += 1u64
+            let CompanyEntry { code: code_opt, company: company_opt, attachments: attachments_opt } = move entry
+            let code: str = match move code_opt {
+                .Some(c) => c,
+                .None => continue,
+            }
+            if code.is_empty() { continue }
+            let name: str = match move company_opt {
+                .Some(n) => n,
+                .None => "",
+            }
+            let attachments: Vec<Attachment> = match move attachments_opt {
+                .Some(list) => list,
+                .None => Vec.new<Attachment>(),
+            }
+            jitter(cfg.delay_company_min, cfg.delay_company_max, mut rng)
+            std.sys.Stdio.eprintln("  Downloading $label [$idx/$pending_count] $code")
+            let ok = false
+            for att in move attachments {
+                let Attachment { file_name: file_name_opt, file_path: file_path_opt } = move att
+                let fname: str = match move file_name_opt {
+                    .Some(v) => v,
+                    .None => continue,
+                }
+                let fpath: str = match move file_path_opt {
+                    .Some(v) => v,
+                    .None => continue,
+                }
+                if !is_report_file(fname, rt) { continue }
+                jitter(cfg.delay_attachment_min, cfg.delay_attachment_max, mut rng)
+                let outcome: Result<(), AppError> = try {
+                    download_file(code, year, job_periode, rt, fpath, cfg)?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(move e),
+                }
+                match move outcome {
+                    .Ok(_) => { ok = true },
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("  [$code] Failed: $fname — ${e.message}")
+                    },
+                }
+            }
+            rows.push(StatusRow {
+                code,
+                company: name,
+                report_type: rt.clone(),
+                periode: job_periode.clone(),
+                year: year.clone(),
+                status: ok,
+            })
+            if ok { save_status(cfg.status_csv, rows.view_of())? }
+        }
+    }
+    ()
+}
+
+priv fn resume_key_string(key: ResumeKey) -> str {
+    "${key.code}\x1f${key.report_type}\x1f${key.periode}\x1f${key.year}"
+}
+
+priv fn entry_key_text(entry: CompanyEntry, report_type: str, periode: str, year: str) -> str {
+    if entry.code is .Some(code) {
+        "${code}\x1f${report_type}\x1f${periode}\x1f${year}"
+    } else {
+        "\x1f${report_type}\x1f${periode}\x1f${year}"
+    }
+}
+
+pub fn main() -> u8 {
+    provide { tls.awslc.Sys, tls.awslc.Live, http.Client.Host } {
+        let args: Vec<str> = std.os.args()
+        if args.len() < 2u64 {
+            std.sys.Stdio.write_out(usage_text()) catch { _ => () }
+            return 1u8
+        }
+        let cfg: Config = load_config(".env") catch {
+            e => {
+                std.sys.Stdio.eprintln("Error: ${e.message}")
+                return 1u8
+            },
+        }
+        let key: std.crypto.SipKey = std.crypto.SipKey.random() catch {
+            _ => std.crypto.SipKey.from_bytes([0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xbau8, 0xdcu8, 0xfeu8, 0xefu8, 0xcdu8, 0xabu8, 0x89u8, 0x67u8, 0x45u8, 0x23u8, 0x01u8]),
+        }
+        let jar: std.sync.Shared<std.sync.Mutex<http.CookieJar>> = std.sync.Shared.new_mutex<http.CookieJar>(http.CookieJar.with_key(key))
+        defer std.sync.Shared.release_mutex<http.CookieJar>(move jar)
+        provide { http.Client.Cookies(jar), http.Client.Redirects(http.RedirectConfig {}) } {
+            try {
+                run_cli(args, cfg)?
+                0u8
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("Error: ${e.message}")
+                    1u8
+                },
+            }
+        }
+    }
+}
