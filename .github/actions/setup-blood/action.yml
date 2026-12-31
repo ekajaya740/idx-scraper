@@ -1,0 +1,27 @@
+name: Set up Blood
+description: Install the pinned Blood toolchain and fetch the packages locked in package.lock
+
+inputs:
+  version:
+    description: Blood toolchain version (X.Y.Z)
+    required: true
+    default: "0.0.28"
+
+runs:
+  using: composite
+  steps:
+    - name: Install Blood ${{ inputs.version }}
+      shell: bash
+      env:
+        BLOOD_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        curl -fsSL https://blood-lang.org/install.sh -o "$RUNNER_TEMP/install-blood.sh"
+        sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        "$HOME/.blood/bin/blood" --version
+    - name: Fetch locked packages
+      shell: bash
+      run: |
+        set -euo pipefail
+        blood pkg fetch
