@@ -35,6 +35,31 @@ Or run directly with the Blood tool:
 blood run -- 2026 all s
 ```
 
+## Releases
+
+Tagged releases (`v*`) are built by `.github/workflows/release.yml` and published on the [Releases](https://github.com/ekajaya740/idx-scraper/releases) page:
+
+| Asset | Platform |
+|---|---|
+| `idx-scraper-<version>-linux-x64.tar.gz` | Linux x86-64 (glibc 2.27+) |
+| `idx-scraper-<version>-linux-arm64.tar.gz` | Linux arm64 |
+| `idx-scraper-<version>-macos-arm64.tar.gz` | macOS 15+ on Apple Silicon |
+
+Each archive contains the `idx-scraper` binary, `README.md` and `LICENSE`; `SHA256SUMS.txt` lists the archive checksums.
+
+```bash
+tar -xzf idx-scraper-0.1.0-linux-x64.tar.gz
+cd idx-scraper-0.1.0-linux-x64
+./idx-scraper 2026 all s
+```
+
+To cut a release, bump `version` in `package.blood`, commit, then tag and push:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
 ## Usage
 
 ```
