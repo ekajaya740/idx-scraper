@@ -1,3 +1,7 @@
 download/
 idx_companies.csv
 .env
+.blood/
+/idx-scraper
+*.o
+*.a
