@@ -4,29 +4,30 @@
 
 IDX Financial Report Scraper — fetches quarterly financial reports (`rdf`) and annual reports (`rda`) from the Indonesia Stock Exchange public API and downloads PDF, XLSX, and ZIP (XBRL) attachments.
 
-Single-file Python CLI with resume capability. No framework, no database.
+Blood single-package CLI with resume capability. No database.
 
 ## Architecture & Data Flow
 
 ```
 CLI args (year, periode, emiten_type)
-  → _get_session()        # requests.Session + WAF cookie + retry adapter
-  → fetch_all_results()   # paginate through IDX API, one (periode, report_type) at a time
-  → main() loop           # iterate companies, filter attachments, download
-  → save_status()         # incremental CSV writes for resume
+  → load_config(".env")      # pkg/config dotenv snapshot + defaults
+  → provide { tls.awslc, http.Client.Host, Client.Cookies(jar), Client.Redirects }
+  → fetch_all_results()      # paginate IDX API, one (periode, report_type) job at a time
+  → run_cli() loop           # filter companies/attachments, stream downloads, save CSV
+  → save_status()            # incremental CSV writes for resume
 ```
 
-**`all` mode**: expands to `[("tw1","rdf"), ("tw2","rdf"), ("tw3","rdf"), ("","rda")]` — four sequential fetch+download jobs in one run.
+**`all` mode**: expands to `[("tw1","rdf"), ("tw2","rdf"), ("tw3","rdf"), ("","rda")]` — four sequential fetch+download jobs in one run. `tw1`/`tw2`/`tw3` also add an `rda` job with that periode label, matching the original script.
 
 **API endpoint**: `GET https://www.idx.co.id/primary/ListedCompany/GetFinancialReport`
 
 **Pagination**: `indexFrom` is a **1-based page number** (not a result offset). `pageSize` (default 100). Total pages computed from `ResultCount`. Cookie refreshed every 10 pages and on 403 retry.
 
-**Resume key**: `(code, report_type, periode, year)` — a 4-tuple. `idx_companies.csv` columns: `code`, `company`, `report_type`, `periode`, `year`, `status`. CSV written incrementally after each successful company. `load_done()` tolerates old CSVs missing `periode`/`year` columns (backward compat).
+**Resume key**: `(code, report_type, periode, year)` — a 4-tuple. `idx_companies.csv` columns: `code`, `company`, `report_type`, `periode`, `year`, `status`. CSV written incrementally after each successful company (atomic `std.sys.write_text`). `load_done()` tolerates old CSVs missing `periode`/`year` columns and the legacy `company`-as-code header.
 
 **Anti-bot measures**:
-- Browser-like headers (`User-Agent`, `Referer`, `Origin`)
-- WAF cookie obtained by visiting the referer page first (`stream=True`, short timeout)
+- Browser-like headers (`User-Agent`, `Accept`, `Accept-Language`, `Referer`, `Origin`)
+- WAF cookie obtained by visiting the referer page first (shared `http.CookieJar` via `http.Client.Cookies`)
 - Cookie refreshed mid-run (every 10 pages, and on 403 retry)
 - Jittered delays between pages, companies, and attachments (configurable via `.env`)
 
@@ -34,8 +35,10 @@ CLI args (year, periode, emiten_type)
 
 ```
 .
-├── main.py              # Everything — config, API client, downloader, CLI
-├── requirements.txt     # pandas, requests, tqdm
+├── main.blood           # Everything — config, API client, downloader, CLI
+├── main_tests.blood     # Unit tests (MemFs / http.Client.Stub, no network)
+├── package.blood        # Dependencies and capability grants
+├── package.lock         # Pinned official Blood packages
 ├── .env.example         # Documented config overrides
 ├── idx_companies.csv    # Resume file (gitignored)
 ├── download/            # Output: {code}/{year}/{periode}/{report_type}/{filename} (gitignored)
@@ -45,56 +48,54 @@ CLI args (year, periode, emiten_type)
 ## Development Commands
 
 ```bash
-pip install -r requirements.txt
-python main.py 2026 all s       # All quarters + annual for 2026
-python main.py 2026 tw1 s       # Just Q1 2026 (rdf + rda)
-python main.py 2025 all s       # 2025 — tracked independently from 2026
-python main.py 2026 tahunan s   # Annual reports only
+blood check
+BLOOD_CPU=generic blood test
+blood lint
+BLOOD_CPU=generic blood build idx_scraper_blood.main -o idx-scraper --release
 ```
 
-No build, lint, or test tooling — single-file script.
-
-`.env` (optional): copy `.env.example` to `.env` and uncomment overrides for `PAGE_SIZE`, delay ranges, `DOWNLOAD_DIR`.
+`BLOOD_CPU=generic` is required on CPUs older than Intel Haswell / AMD Zen (otherwise native binaries trap with SIGILL). For quick local runs: `blood run -- 2026 tw1 s`.
 
 ## Code Conventions & Common Patterns
 
 ### Single-file structure
 
-Everything lives in `main.py` with clear section separators:
+Everything lives in `main.blood` with clear section separators:
 
 ```
-# Configuration (defaults; override via .env)
-# Helpers (_jitter, _refresh_cookie, _get_session, _load_env)
-# API fetching (build_params, fetch_page, fetch_all_results)
-# Filtering & downloading (is_report_file, download_file)
-# Resume / progress tracking (save_status, load_done)
-# Main
+# Constants (defaults; override via .env)
+# Errors and configuration
+# API response types (@derive(std.Json))
+# Work planning and filtering
+# URLs
+# Resume CSV (pkg/csv)
+# HTTP (pkg/http)
+# Download
+# CLI
 ```
 
-### Session reuse
+### HTTP and cookies
 
-One `requests.Session` for the entire run — cookie persistence, connection pooling, retry adapter with exponential backoff on `[429, 500, 502, 503, 504]`. Cookie refreshed every 10 API pages and on any 403 response.
+`main` provides `tls.awslc.Sys, tls.awslc.Live, http.Client.Host`, then `http.Client.Cookies(jar)` with a random-keyed `http.CookieJar` and `http.Client.Redirects`. `refresh_cookie()` visits the referer page and swallows failures. `fetch_page()` retries once after a 403. Downloads use `Client.open` + `Client.read_body` streaming into `std.sys.Fs.write_all`, never buffering whole files.
 
 ### Jittered delays
 
-`jitter(delay_range)` → `time.sleep(random.uniform(min, max))`. Three delay bands:
+`jitter(delay_range_min, delay_range_max, mut rng)` → `std.rand.Rng.range_f64` + `std.time.sleep`. Three delay bands:
 - `DELAY_PAGE` — between API page requests
 - `DELAY_COMPANY` — between processing each company
 - `DELAY_ATTACHMENT` — between each file download within a company
 
 ### .env loading
 
-Pure stdlib parser — no `python-dotenv` dependency. Reads `KEY=VALUE` lines, strips quotes, skips comments and blank lines. Applied at module level via `_apply_env()` so imports see final values.
+`pkg/config` `load_dotenv_file(".env", true)` (missing file -> defaults). `PAGE_SIZE`, `DOWNLOAD_TIMEOUT`, `DOWNLOAD_DIR`, and the three delay min/max pairs. Paths are relative to the current working directory.
 
 ### CSV format
 
-`idx_companies.csv`: `code, company, report_type, periode, year, status`.
-
-`code` = emiten code (key), `company` = real name from API (`NamaEmiten`). `load_done()` handles backward compat: tolerates missing `periode`/`year` columns and old `company`-as-code format.
+`idx_companies.csv`: `code, company, report_type, periode, year, status`. Uses `pkg/csv` for RFC 4180 quoting and parsing. `code` = emiten code (key), `company` = real name from API (`NamaEmiten`). Status written as `True`/`False`.
 
 ### Error handling
 
-Individual download failures log with `tqdm.write()` but don't crash the run. API errors propagate (`raise_for_status()`). WAF cookie pre-fetch failure is silently swallowed. 403 on API calls triggers a cookie refresh and retry.
+Individual download failures log to stderr and don't crash the run. API errors fail the current job with a message on stderr and exit code 1. A 403 on API calls triggers a cookie refresh and retry.
 
 ### Filtering logic
 
@@ -105,17 +106,16 @@ Individual download failures log with `tqdm.write()` but don't crash the run. AP
 
 | File | Role |
 |---|---|
-| `main.py` | Entire application |
-| `requirements.txt` | `pandas`, `requests`, `tqdm` |
+| `main.blood` | Entire application |
+| `main_tests.blood` | Unit tests (no network) |
+| `package.blood` / `package.lock` | Blood deps and caps |
 | `.env.example` | Documented config template |
 | `idx_companies.csv` | Runtime resume state (gitignored) |
 
 ## Runtime/Tooling Preferences
 
-- **Runtime**: Python 3.10+
-- **Package manager**: pip
-- **No virtual env enforced** — use at your discretion
-- **No type checking**, **no linting**, **no tests** — single-use scraper script
+- **Language**: Blood (`0.0.28`), official packages `http`, `tls.awslc`, `csv`, `config`
+- **No Python**, no pip, no build scripts
 
 ## Git Conventions
 
@@ -135,18 +135,10 @@ Individual download failures log with `tqdm.write()` but don't crash the run. AP
 - Push to `main` after all commits are ready
 - Description is lowercase, imperative mood, no period at the end
 
-Example history:
-```
-fix: use page number for indexFrom instead of result offset
-feat: add 'all' mode to fetch tw1+tw2+tw3 (rdf) + annual (rda) in one run
-feat: include periode in resume key, download path, and CSV; add XLS/XLSX support
-feat: add year column to resume CSV so multiple years can be tracked independently
-```
-
 ## Testing & QA
 
-No test framework. Manual QA:
-1. Run with a limited page size (`PAGE_SIZE=2` in `.env` or source)
+`main_tests.blood` uses `std.sys.MemFs` and `http.Client.Stub`; no network. Manual QA:
+1. Build the binary and run with a limited page size (`PAGE_SIZE=2` in `.env`)
 2. Verify `idx_companies.csv` has columns: `code`, `company`, `report_type`, `periode`, `year`, `status`
 3. Verify `download/{code}/{year}/{periode}/{report_type}/` structure
 4. Verify ZIP and XLS/XLSX files are downloaded alongside PDFs

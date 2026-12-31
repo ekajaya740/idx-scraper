@@ -1,27 +1,44 @@
-# IDX Financial Report Scraper
+# IDX Financial Report Scraper (Blood)
 
-Downloads quarterly financial reports (`rdf`) and annual reports (`rda`) from the Indonesia Stock Exchange (IDX) website.
+Downloads quarterly financial reports (`rdf`) and annual reports (`rda`) from the Indonesia Stock Exchange (IDX) website. A Blood rewrite of the original Python script.
+
+## Requirements
+
+- [Blood](https://github.com/anomalyco/blood) `0.0.28` (the toolchain used to build and test this rewrite)
+- Linux x86-64 with Clang 16+ (see the Blood README for other platforms)
+- On CPUs older than Intel Haswell or AMD Zen, build with `BLOOD_CPU=generic` (for example the AMD Jaguar family)
+
+Dependencies are pinned in `package.lock`; no Python or pip is needed.
 
 ## Quick Start
 
 ```bash
-# Install dependencies
-pip install -r requirements.txt
+# Fetch locked packages (offline works if the Blood store already has them)
+blood pkg lock --offline
+
+# Build the binary
+BLOOD_CPU=generic blood build idx_scraper_blood.main -o idx-scraper --release
 
 # Download all reports for 2026 (Q1+Q2+Q3 financial + annual)
-python main.py 2026 all s
+./idx-scraper 2026 all s
 
 # Download just Q1 2026 financial + annual reports
-python main.py 2026 tw1 s
+./idx-scraper 2026 tw1 s
 
 # Download 2025 too — resume CSV tracks years independently
-python main.py 2025 all s
+./idx-scraper 2025 all s
+```
+
+Or run directly with the Blood tool:
+
+```bash
+blood run -- 2026 all s
 ```
 
 ## Usage
 
 ```
-python main.py <year> <periode> [emiten_type]
+./idx-scraper <year> <periode> [emiten_type]
 ```
 
 | Arg | Values | Description |
@@ -32,7 +49,7 @@ python main.py <year> <periode> [emiten_type]
 
 ## Configuration
 
-Copy `.env.example` to `.env` and uncomment overrides:
+Copy `.env.example` to `.env` in the working directory and uncomment overrides:
 
 | Variable | Default | Description |
 |---|---|---|
@@ -42,6 +59,8 @@ Copy `.env.example` to `.env` and uncomment overrides:
 | `DELAY_PAGE_MIN` / `MAX` | `1.0` / `3.0` | Jitter between API pages |
 | `DELAY_COMPANY_MIN` / `MAX` | `0.5` / `2.0` | Jitter between companies |
 | `DELAY_ATTACHMENT_MIN` / `MAX` | `0.2` / `0.8` | Jitter between file downloads |
+
+`.env` and all relative paths (`DOWNLOAD_DIR`, `idx_companies.csv`) are resolved from the current working directory.
 
 ## What It Downloads
 
@@ -75,7 +94,7 @@ Progress is tracked in `idx_companies.csv`:
 | `year` | `2026` |
 | `status` | `True` / `False` |
 
-Interrupted runs skip already-downloaded `(code, report_type, periode, year)` tuples — just re-run the same command. Different years are tracked independently.
+Interrupted runs skip already-downloaded `(code, report_type, periode, year)` tuples — just re-run the same command. Different years are tracked independently. Old CSVs missing `periode`/`year` columns and the legacy `company`-as-code header are still read.
 
 ## API
 
@@ -85,7 +104,17 @@ GET https://www.idx.co.id/primary/ListedCompany/GetFinancialReport
 
 Parameters: `indexFrom` (page number, 1-based), `pageSize`, `year`, `reportType` (`rdf`|`rda`), `EmitenType`, `periode`, `kodeEmiten`, `SortColumn`, `SortOrder`.
 
-The site uses a WAF — the scraper obtains the required cookie by visiting the referer page first, then uses jittered delays between requests to avoid triggering rate limits.
+The site uses a WAF: the scraper visits the referer page first to obtain the required cookie (sharing a cookie jar across requests), sends browser-like headers, refreshes the cookie every 10 pages and on a 403 retry, and uses jittered delays between requests. The Python `cloudscraper` dependency is not needed.
+
+## Development
+
+```bash
+blood check
+BLOOD_CPU=generic blood test
+blood lint
+```
+
+`main_tests.blood` covers work-list expansion, filename filtering, URL encoding, JSON decoding, resume CSV round-trips and legacy CSVs, `.env` loading, and streaming downloads through `http.Client.Stub` + `std.sys.MemFs`.
 
 ## See Also
 
