@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_CPU: generic
+
+jobs:
+  check:
+    name: Check, lint and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+      - name: Check
+        run: blood check
+      - name: Lint
+        run: blood lint
+      - name: Test
+        run: blood test
+
+  build:
+    name: Build linux-x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+      - name: Build binary
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          blood build idx_scraper_blood.main -o dist/idx-scraper --target linux-x64 --release
+      - name: Smoke test binary
+        run: |
+          set +e
+          output="$(./dist/idx-scraper)"
+          status=$?
+          set -e
+          echo "$output"
+          [ "$status" -eq 1 ]
+          printf '%s\n' "$output" | grep -q '^Usage: idx-scraper '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: idx-scraper-linux-x64
+          path: dist/idx-scraper
+          if-no-files-found: error
