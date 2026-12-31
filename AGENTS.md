@@ -39,6 +39,7 @@ CLI args (year, periode, emiten_type)
 ├── main_tests.blood     # Unit tests (MemFs / http.Client.Stub, no network)
 ├── package.blood        # Dependencies and capability grants
 ├── package.lock         # Pinned official Blood packages
+├── .github/             # CI (check, lint, test, build) and tagged release workflows
 ├── .env.example         # Documented config overrides
 ├── idx_companies.csv    # Resume file (gitignored)
 ├── download/            # Output: {code}/{year}/{periode}/{report_type}/{filename} (gitignored)
